@@ -508,12 +508,13 @@ def do_verify(label):
     rstat = stats(lat)
     r_mib = round(info['size'] / 2**20 / max(sum(lat), 0.01), 2)
     w_mib = st['write_avg_mib']
+    wstat = st.get('write_stats') or {}
     wrong_card = any(m.get('kind') == 'WRONG_OR_STALE_RUN' for m in mismatches)
     if removed or seq_end != cur_seq or wrong_card:
         verdict = 'INCOMPLETE'
     elif mismatches or kerrs:
         verdict = 'BAD'
-    elif (w_mib < MIN_WRITE_MIB or wstat['over5s'] > 0 or rstat['over5s'] > 0 or
+    elif (w_mib < MIN_WRITE_MIB or wstat.get('over5s', 0) > 0 or rstat['over5s'] > 0 or
           (rstat['median'] > 0 and rstat['p99'] / rstat['median'] > 5)):
         verdict = 'SUSPECT'
     else:
@@ -528,7 +529,7 @@ def do_verify(label):
     save_state(sp, st)
     print(f'=== FINAL VERDICT {verdict} ===', flush=True)
     print(f'write={w_mib} MiB/s read={r_mib} MiB/s mismatches={len(mismatches)} '
-          f'stalls>5s(write/read)={wstat["over5s"]}/{rstat["over5s"]} '
+          f'stalls>5s(write/read)={wstat.get("over5s", 0)}/{rstat["over5s"]} '
           f'p99/median={rstat["p99"]/max(rstat["median"],0.0001):.1f} '
           f'kernel_errors={len(kerrs)} seq={cur_seq}->{seq_end} elapsed={time.time()-t_all:.0f}s', flush=True)
     for l in kerrs[-10:]:
