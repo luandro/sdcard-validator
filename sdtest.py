@@ -23,7 +23,23 @@ DEV = '/dev/sda'
 SECTOR = 4096
 CHUNK = 4 * 1024 * 1024
 MAGIC = b'WLCARD01'
-STATE_DIR = os.path.expanduser('~/.local/share/sdtest')
+def default_state_dir():
+    """Root (sudo/pkexec) has HOME=/root or /nonexistent, so never use '~' as root."""
+    env = os.environ.get('SDTEST_STATE_DIR')
+    if env:
+        return os.path.expanduser(env)
+    if os.geteuid() == 0:
+        sudo_user = os.environ.get('SUDO_USER')
+        if sudo_user and sudo_user != 'root':
+            try:
+                import pwd
+                return os.path.join(pwd.getpwnam(sudo_user).pw_dir, '.local/share/sdtest')
+            except KeyError:
+                pass
+        return '/var/lib/sdtest'
+    return os.path.expanduser('~/.local/share/sdtest')
+
+STATE_DIR = default_state_dir()
 PROTECTED = []          # list of (diskid_lower, size_bytes)
 MIN_WRITE_MIB = 9.5     # 10 MB/s (SD Class 10 / U1 minimum sustained write)
 DEVNAME = 'sda'
@@ -546,7 +562,9 @@ def parse_protect(spec):
 def main(argv=None):
     ap = argparse.ArgumentParser(description='Rigorous microSD card health validator (destructive)')
     ap.add_argument('--device', default='/dev/sda', help='target block device (default: /dev/sda)')
-    ap.add_argument('--state-dir', default='~/.local/share/sdtest', help='state directory')
+    ap.add_argument('--state-dir', default=None,
+                    help='state directory (default: $SDTEST_STATE_DIR, else $SUDO_USER home, '
+                         'else /var/lib/sdtest for root, else ~/.local/share/sdtest)')
     ap.add_argument('--protect', action='append', default=[],
                     help='never touch this disk id, optionally @SIZE_SECTORS (repeatable)')
     ap.add_argument('--min-write-mib', type=float, default=9.5,
@@ -554,7 +572,8 @@ def main(argv=None):
     ap.add_argument('action', choices=['identify', 'probe', 'quick', 'write', 'verify'])
     ap.add_argument('label', nargs='?', help='run label (auto-generated timestamp if omitted)')
     args = ap.parse_args(argv)
-    configure(args.device, args.state_dir, [parse_protect(p) for p in args.protect],
+    state_dir = args.state_dir or default_state_dir()
+    configure(args.device, state_dir, [parse_protect(p) for p in args.protect],
               args.min_write_mib)
     label = args.label or now()
     if args.action == 'identify':

@@ -41,7 +41,7 @@ sudo python3 sdtest.py --device /dev/sda verify card-A-full
 sudo python3 reclaim_probe.py --device /dev/sda --slow-gib 4 --fast-gib 26
 ```
 
-State is stored atomically in `~/.local/share/sdtest/<label>.json` (override with `--state-dir`) and stays `INCOMPLETE` until a post-reseat full verify produces a verdict. A `BAD` verdict is permanent for that run.
+State is stored atomically in `<state-dir>/<label>.json` and stays `INCOMPLETE` until a post-reseat full verify produces a verdict. A `BAD` verdict is permanent for that run. With root privileges (`sudo`), the default is `$SUDO_USER`'s `~/.local/share/sdtest`; under `pkexec` (no `SUDO_USER`) it is `/var/lib/sdtest`. Override with `--state-dir` or `$SDTEST_STATE_DIR` — the same state dir must be passed to `write` and `verify`.
 
 ### Protecting a live card
 
