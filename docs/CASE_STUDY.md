@@ -1,0 +1,25 @@
+# Case study: three 32 GB cards (Dec 2026)
+
+Three nominally 32 GB microSD cards were screened in a Linux laptop with a built-in USB 3.0 Realtek `0bda:0316` reader (`removable=1`, `hotplug=0`, `write_cache=write through`, `discard_granularity=0`). All had previously held Raspberry Pi / RK3328 boot images. A known-good 29.76 GiB card wrote a full image in ~22 min (~23 MiB/s) through the same reader.
+
+| Card | Size | Quick-screen result | Verdict |
+|---|---|---|---|
+| card1 / card1r | 29.760 GiB | 0 mismatches, 0 errors; write 3.2 → 6.57 MiB/s after reseat; read 81–89 MiB/s; per-chunk write 1.3–43 MiB/s | **SUSPECT** — reject for boot media |
+| card2 | 29.119 GiB | 44 write EIOs (from 9.24 GiB onward), 52 mismatches (8 silent corruptions), ~174 failed commands / 522 kernel log lines | **BAD** — destroy |
+| card3 | 29.119 GiB | 52 write EIOs (from 5.54 GiB onward), 60 mismatches (8 silent corruptions), ~206 failed commands / 620 kernel log lines, 0.38 MiB/s write, one `diskseq` reset | **BAD** — destroy |
+
+## Key findings
+
+1. **Card 2 returned data from the wrong address.** Reads at 8.32 and 8.78 GiB contained valid tags for 4.62 and 5.08 GiB — controller/FTL corruption, not bad electrical contacts. Card 2 and card 3 both silently corrupted ~8 successfully written chunks each, so neither is fit even for scratch storage.
+2. **Card 1 was SUSPECT, not proven dead.** In run 1 its fastest chunk took 0.235 s; in run 2, 31 of the same 64 offsets took <0.18 s, so "slow 0–11 GiB / fast 11–30 GiB" was a fallacy caused by an ascending pass (position confounded with elapsed time/FTL state). A two-pass 128 MiB overwrite in a slow zone gave 2.9 → 2.7 MiB/s (0.94×), which only shows a small overwrite does not reclaim the card — not that the NAND is worn. Opus 5.6 estimated ~25–35% chance of passing a full sequential write + post-reseat verify and ~10–15% trustworthiness as boot media; recommended one full unattended pass before discarding, or simply buying a replacement.
+3. **Buffered readback had produced false confidence earlier.** A previous card had "passed" a `chunk_write.py` verification that used `O_SYNC` + buffered `pread` (both served from page cache); an `O_DIRECT` test later found real mismatches. This motivated the `O_DIRECT` + physical-reseat design.
+4. **A prior "168 EIO" incident was a card swap mid-test**, not flash failure: the kernel logged `Not Ready / Medium not present` at 5.39 GiB and another card appeared 11 s later. Always cross-check kernel logs and `diskseq` before attributing failures to NAND.
+
+## Lessons encoded in the tool
+
+- Shuffled offsets in `quick` (separate address from time).
+- Abort after 3 consecutive write EIOs (dead cards should not cost 1–2 h of 34 s timeouts).
+- Count silent corruption separately from failed writes.
+- Include failed-write timeouts in stall statistics; divide kernel error lines by ~3 to estimate failed commands.
+- `diskseq`-enforced physical reseat before any GOOD verdict.
+- `--protect DISKID@SIZE_SECTORS` to guard a live card without blocking other cards cloned from the same image (disk IDs alone are shared).
