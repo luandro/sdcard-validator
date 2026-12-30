@@ -15,6 +15,14 @@ Three nominally 32 GB microSD cards were screened in a Linux laptop with a built
 3. **Buffered readback had produced false confidence earlier.** A previous card had "passed" a `chunk_write.py` verification that used `O_SYNC` + buffered `pread` (both served from page cache); an `O_DIRECT` test later found real mismatches. This motivated the `O_DIRECT` + physical-reseat design.
 4. **A prior "168 EIO" incident was a card swap mid-test**, not flash failure: the kernel logged `Not Ready / Medium not present` at 5.39 GiB and another card appeared 11 s later. Always cross-check kernel logs and `diskseq` before attributing failures to NAND.
 
+## Follow-up: card 1 recovery attempt (Dec 29, 2026)
+
+- `quick` screen again: SUSPECT (write 5.27 MiB/s, read 88.13 MiB/s, 0 errors).
+- Full sequential `write`: 15.56 MiB/s avg I/O (11.56 MiB/s wall), 0 errors, 0 kernel errors, one 5.42 s stall, `diskseq` 94.
+- Physical removal ≥10 s + reinsert (`diskseq` 94→96), then full `verify`: read 91.26 MiB/s, **0 mismatches**, 0 kernel errors, p99/median 1.1.
+- Final verdict: **SUSPECT** — speed and integrity recovered (~3–5× faster than scattered quick writes), supporting FTL/GC-debt rather than dead NAND, but the single >5 s write stall bars a GOOD verdict. Not for boot media; optional second full write+verify under a new label for non-critical use.
+- Two bugs surfaced and fixed in this repo: `verify` referenced undefined `wstat` at the verdict step (now reads saved `write_stats`), and the default state dir used `~` (under pkexec that resolves to `/root`, so state was not found; root now resolves `$SUDO_USER` home or `/var/lib/sdtest`, overridable via `--state-dir` / `$SDTEST_STATE_DIR`).
+
 ## Lessons encoded in the tool
 
 - Shuffled offsets in `quick` (separate address from time).
