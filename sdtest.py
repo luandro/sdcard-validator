@@ -643,7 +643,7 @@ def do_verify(label):
         if i % 256 == 0 or i == info['chunks'] - 1:
             print(f'VERIFY {i+1}/{info["chunks"]} ({(off+length)/2**30:.1f} GiB) '
                   f'avg={CHUNK/2**20/(sum(lat)/max(len(lat),1)):.1f} MiB/s '
-                  f'bad={len(mismatches)} elapsed={time.time()-t_all:.0f}s', flush=True)
+                  f'bad={len(mismatches)} elapsed={time.monotonic()-t_all:.0f}s', flush=True)
             st['verify_mismatches'] = mismatches
             save_state(sp, st)
     os.close(fd)
