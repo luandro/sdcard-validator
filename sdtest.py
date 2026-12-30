@@ -125,6 +125,20 @@ def chunks_for(size):
         out.append((off, size - off))
     return out
 
+def read_diskid():
+    """MBR disk signature as 0x%08x, '' if no valid MBR, None if the read failed."""
+    try:
+        fd = os.open(DEV, os.O_RDONLY)
+        try:
+            mbr = os.pread(fd, 512, 0)
+        finally:
+            os.close(fd)
+    except OSError:
+        return None
+    if len(mbr) >= 512 and mbr[510:512] == b'\x55\xaa':
+        return '0x%08x' % struct.unpack_from('<I', mbr, 440)[0]
+    return ''
+
 def safety_check(require_writable=False):
     """Fail closed unless DEV is a removable USB device, unmounted and unprotected."""
     global USB_PORT, KERR_RE
@@ -135,8 +149,7 @@ def safety_check(require_writable=False):
     devpath = os.path.realpath(os.path.join(SYSDEV, 'device'))
     USB_PORT = _usb_port_from_devpath(devpath)
     KERR_RE = _build_kerr(USB_PORT)
-    rc_id, diskid = cmd(f'sfdisk --disk-id {DEV} 2>/dev/null')
-    diskid = diskid.lower() if rc_id == 0 else ''
+    diskid = read_diskid()
     with open('/proc/mounts') as f:
         mounts = [l.strip() for l in f if l.startswith(DEV)]
     holders = glob.glob(os.path.join(SYSDEV, f'{DEVNAME}*/holders/*'))
@@ -149,10 +162,10 @@ def safety_check(require_writable=False):
         raise RuntimeError(f'REFUSE: {DEV} is not a removable USB device')
     if size < 1 * 2**30 or size > 4 * 2**40:
         raise RuntimeError('REFUSE: implausible device size')
-    if PROTECTED and not diskid:
+    if PROTECTED and diskid is None:
         raise RuntimeError('REFUSE: --protect configured but disk signature could not be read')
     for pid, psize in PROTECTED:
-        if pid == diskid and (psize is None or psize == size):
+        if diskid and pid == diskid and (psize is None or psize == size):
             raise RuntimeError(f'REFUSE: protected disk signature {pid} @ {psize}')
     if mounts or holders:
         raise RuntimeError(f'REFUSE: device busy (mounts={mounts}, holders={holders})')
