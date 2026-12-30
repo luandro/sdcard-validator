@@ -48,6 +48,23 @@ Shuffling `quick`'s offsets matters: an ascending pass confounds logical address
 | `smartctl`, `sdparm` | Little value on consumer SD over USB (they see the reader, not the card) |
 | CID/CSD sysfs | Only via a native `/dev/mmcblkN` slot; CIDs can be cloned, so supporting evidence only |
 
+## Recovery workflow (`recover.py`)
+
+For a card that is only SUSPECT (clean data but slow/stalling) or for re-validating after a format/erase, `recover.py` runs per pass: quick screen → full tagged write → wait for real physical removal (≥10 s, same size, new `diskseq` or new `boot_id`) → full post-reseat verify. It requires `--device` and an explicit sector-count confirmation (unless `--yes`), auto-labels `CARD-p1`, `CARD-p2`, resumes at verify when a write is already done, and stops on BAD/SUSPECT/INCOMPLETE.
+
+Rules derived from real-card triage:
+
+- Run full passes on a quiet host. Any OOM kill or journald "Missed N kernel messages" gap during the run makes a clean pass **INCOMPLETE** (host interference), not SUSPECT/BAD; rerun once on a quiet host.
+- Any mismatch, I/O error, or card-related kernel error in the write or verify window → **BAD**.
+- Clean data with a >5 s stall on a quiet host or sustained write <9.5 MiB/s → **SUSPECT** (scratch-only). Don't loosen the 5 s threshold after seeing a result.
+- Retry budget: pass 1, optional pass 2 for recovery, one rerun only if the host interfered, plus a third clean pass and a clean `rand4k` only if the card is intended as boot media.
+- Don't erase before pass 2 (it changes two things at once); native-slot `blkdiscard` (`native_erase.sh`) is optional before a final full pass or before formatting.
+- Card identity: label cards physically; `--protect DISKID@SECTORS` guards a live card. Do not swap cards or run with similar cards nearby.
+- Never pull the card during a write/erase/format; wait for `WRITE_DONE` before the reseat step.
+- Keep a known-good image backup; never use a suspect card for swap, databases, logging, or the only copy of anything.
+
+Formatting (`format_card.sh`) is only for cards that passed integrity and are used as non-critical/scratch storage: one MBR partition at 4 MiB, FAT32 or exFAT, read-only fsck.
+
 ## Verdicts and limits
 
 - **GOOD**: full write + post-reseat full verify, zero mismatches, zero device kernel errors, ≥ 9.5 MiB/s sustained write, no chunk > 5 s.
@@ -60,6 +77,6 @@ No one-day test proves long-term endurance. GOOD means "every sector stored and 
 ### Recovery attempts (only for SUSPECT)
 
 - Through a USB reader: effectively none. ATA SECURITY ERASE, SCSI SANITIZE, and `mmc erase` do not reach the card; `discard_granularity=0` means `blkdiscard` is a no-op.
-- In a native SD slot (e.g. a Raspberry Pi booted from USB/network): `blkdiscard /dev/mmcblkN` (Linux CMD38 erase) is the best available attempt, followed by a full write/reseat/verify. It is not a factory reset and may not restore speed.
+- In a native SD slot (e.g. a Raspberry Pi booted from USB/network): `native_erase.sh` runs `blkdiscard /dev/mmcblkN` (Linux sends DISCARD if the card advertises it, else CMD38 ERASE) as the best available attempt, followed by a full write/reseat/verify. It is not a factory reset and may not restore speed. Guards require `/sys/block/mmcblkN/device/type = SD` (eMMC is `MMC`), exact sector count, and unmounted/not-root.
 - Formatting only writes filesystem metadata and cannot fix raw block write speed.
 - Repartitioning to "avoid slow LBAs" is not defensible: the FTL does not tie logical addresses to fixed physical NAND.

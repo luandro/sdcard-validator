@@ -36,7 +36,13 @@ class TestChunkLayout(unittest.TestCase):
         s = sdtest.stats([0.1] * 99 + [6.0])
         self.assertEqual(s['median'], 0.1)
         self.assertEqual(s['over5s'], 1)
+        self.assertEqual(s['over1s'], 1)
         self.assertGreaterEqual(s['p99'], s['median'])
+        # worst 256 MiB window = 64 chunks of 4 MiB
+        vals = [0.1] * 64 + [1.0] * 64
+        w = sdtest.stats(vals)
+        self.assertEqual(w['worst_window_start_gib'], 0.25)
+        self.assertAlmostEqual(w['worst_window_mib'], 4.0, places=1)
 
 
 class TestConfigure(unittest.TestCase):
@@ -47,9 +53,18 @@ class TestConfigure(unittest.TestCase):
         self.assertEqual(sdtest.SYSDEV, '/sys/block/sdb')
         self.assertIsNotNone(sdtest.KERR_RE)
         self.assertTrue(sdtest.KERR_RE.search('kernel: I/O error, dev sdb, sector 123'))
+        self.assertTrue(sdtest.KERR_RE.search('kernel: Sense Key : Hardware Error [current]'))
+        # USB reset regex must be scoped to the card's USB port (or disabled)
+        pat = sdtest._build_kerr('2-3')
+        self.assertTrue(pat.search('usb 2-3: reset high-speed USB device number 4'))
+        self.assertFalse(pat.search('usb 1-2: reset high-speed USB device number 9'))
+        nopat = sdtest._build_kerr(None)
+        self.assertFalse(nopat.search('usb 2-3: reset high-speed USB device number 4'))
         self.assertEqual(sdtest.parse_protect('0xdeadbeef@62410752'),
                          ('0xdeadbeef', 62410752 * 512))
         self.assertEqual(sdtest.parse_protect('0xdeadbeef'), ('0xdeadbeef', None))
+        self.assertEqual(sdtest._usb_port_from_devpath(
+            '/sys/devices/pci0000:00/0000:00:14.0/usb2/2-3/2-3:1.0/host0/target0:0:0/0:0:0:0'), '2-3')
 
 
 if __name__ == '__main__':

@@ -9,10 +9,12 @@ Usage:
   sudo python3 sdtest.py [--device /dev/sda] quick <label>      # 64 tagged O_DIRECT writes + verify
   sudo python3 sdtest.py [--device /dev/sda] write <label>      # full-card offset-tagged write
   sudo python3 sdtest.py [--device /dev/sda] verify <label>     # requires physical reseat
+  sudo python3 sdtest.py [--device /dev/sda] rand4k <label>     # 120 s random 4 KiB O_DIRECT test
 
-State is saved atomically in ~/.local/share/sdtest/<label>.json and marked
-INCOMPLETE until a post-reseat full verification produces a final verdict.
-Exit codes: GOOD/QUICK_PASS=0, SUSPECT=1, BAD=2, INCOMPLETE=3.
+For full recovery workflow use recover.py. State is saved atomically in
+<state-dir>/<label>.json and marked INCOMPLETE until a post-reseat full
+verification produces a final verdict.
+Exit codes: GOOD/QUICK_PASS/RAND4K_PASS=0, SUSPECT=1, BAD=2, INCOMPLETE=3.
 
 Optional guard for a live card you must never overwrite:
   --protect 0x22d631a0@62410752   (disk signature @ exact sector count, repeatable)
@@ -45,9 +47,24 @@ MIN_WRITE_MIB = 9.5     # 10 MB/s (SD Class 10 / U1 minimum sustained write)
 DEVNAME = 'sda'
 SYSDEV = '/sys/block/sda'
 KERR_RE = None
+USB_PORT = None
+
+def _build_kerr(port):
+    d = re.escape(DEVNAME)
+    usb_part = rf'usb\s+{re.escape(port)}:\s*reset' if port else r'(?!)'
+    return re.compile(
+        rf'(I/O error, dev {d}|Buffer I/O error on dev {d}|blk_update_request:.*{d}|'
+        rf'DID_ERROR|Sense Key\s*:\s*(Medium|Hardware|Illegal)|{usb_part}|'
+        rf'sd [\d:]+:.*(error|failed|timeout))', re.I)
+
+def _usb_port_from_devpath(devpath):
+    for part in devpath.split('/'):
+        if re.match(r'^\d+-[\d.]+$', part):
+            return part
+    return None
 
 def configure(dev, state_dir, protected, min_write_mib):
-    global DEV, STATE_DIR, PROTECTED, MIN_WRITE_MIB, DEVNAME, SYSDEV, KERR_RE
+    global DEV, STATE_DIR, PROTECTED, MIN_WRITE_MIB, DEVNAME, SYSDEV, KERR_RE, USB_PORT
     if not dev.startswith('/dev/'):
         raise RuntimeError('device must be a /dev/ path')
     DEV = dev
@@ -56,11 +73,12 @@ def configure(dev, state_dir, protected, min_write_mib):
     STATE_DIR = os.path.expanduser(state_dir)
     PROTECTED = protected
     MIN_WRITE_MIB = min_write_mib
-    d = re.escape(DEVNAME)
-    KERR_RE = re.compile(
-        rf'(I/O error, dev {d}|Buffer I/O error on dev {d}|blk_update_request:.*{d}|'
-        rf'DID_ERROR|Sense Key:\s*(Medium|Hardware|Illegal)|usb\s+[\d.-]+:\s*reset|'
-        rf'sd [\d:]+:.*(error|failed|timeout))', re.I)
+    USB_PORT = None
+    try:
+        USB_PORT = _usb_port_from_devpath(os.path.realpath(os.path.join(SYSDEV, 'device')))
+    except OSError:
+        pass
+    KERR_RE = _build_kerr(USB_PORT)
 
 class Incomplete(Exception):
     pass
@@ -109,44 +127,84 @@ def chunks_for(size):
 
 def safety_check(require_writable=False):
     """Fail closed unless DEV is a removable USB device, unmounted and unprotected."""
+    global USB_PORT, KERR_RE
     size = size_sectors() * 512
     rc, hotplug = cmd(f'lsblk -d -n -o HOTPLUG {DEV}')
     removable = open(os.path.join(SYSDEV, 'removable')).read().strip()
     write_cache = open(os.path.join(SYSDEV, 'queue/write_cache')).read().strip()
     devpath = os.path.realpath(os.path.join(SYSDEV, 'device'))
-    _, diskid = cmd(f'sfdisk --disk-id {DEV} 2>/dev/null')
-    diskid = diskid.lower()
+    USB_PORT = _usb_port_from_devpath(devpath)
+    KERR_RE = _build_kerr(USB_PORT)
+    rc_id, diskid = cmd(f'sfdisk --disk-id {DEV} 2>/dev/null')
+    diskid = diskid.lower() if rc_id == 0 else ''
     with open('/proc/mounts') as f:
         mounts = [l.strip() for l in f if l.startswith(DEV)]
     holders = glob.glob(os.path.join(SYSDEV, f'{DEVNAME}*/holders/*'))
     print(f'DEV={DEV} size={size} ({size/2**30:.3f} GiB) diskseq={diskseq()} '
           f'hotplug={hotplug!r} removable={removable!r} write_cache={write_cache!r} '
-          f'diskid={diskid} usb={"usb" in devpath.lower()} '
+          f'diskid={diskid} usb={"usb" in devpath.lower()} usbport={USB_PORT} '
           f'mounts={len(mounts)} holders={len(holders)}', flush=True)
     print(f'devpath={devpath}', flush=True)
     if removable != '1' or 'usb' not in devpath.lower():
         raise RuntimeError(f'REFUSE: {DEV} is not a removable USB device')
     if size < 1 * 2**30 or size > 4 * 2**40:
         raise RuntimeError('REFUSE: implausible device size')
+    if PROTECTED and not diskid:
+        raise RuntimeError('REFUSE: --protect configured but disk signature could not be read')
     for pid, psize in PROTECTED:
         if pid == diskid and (psize is None or psize == size):
             raise RuntimeError(f'REFUSE: protected disk signature {pid} @ {psize}')
     if mounts or holders:
         raise RuntimeError(f'REFUSE: device busy (mounts={mounts}, holders={holders})')
     chunks = chunks_for(size)
+    base = {'size': size, 'diskseq': diskseq(), 'diskid': diskid,
+            'devpath': devpath, 'chunks': len(chunks), 'boot_id': boot_id()}
     if not require_writable:
-        return {'size': size, 'diskseq': diskseq(), 'diskid': diskid,
-                'devpath': devpath, 'chunks': len(chunks)}
+        return base
     # Hold O_EXCL|O_DIRECT for the entire destructive phase
     fd = os.open(DEV, os.O_RDWR | os.O_EXCL | os.O_DIRECT)
-    return {'size': size, 'diskseq': diskseq(), 'diskid': diskid,
-            'devpath': devpath, 'chunks': len(chunks), 'fd': fd}
+    base['fd'] = fd
+    return base
 
-def kernel_errors(start, end):
+def boot_id():
+    try:
+        return open('/proc/sys/kernel/random/boot_id').read().strip()
+    except OSError:
+        return None
+
+def oom_kill_count():
+    try:
+        with open('/proc/vmstat') as f:
+            for line in f:
+                if line.startswith('oom_kill '):
+                    return int(line.split()[1])
+    except OSError:
+        pass
+    return None
+
+def kernel_scan(start, end):
+    """Return {'errors': [...], 'missed': N} for the window.
+
+    'missed' counts journald 'Missed N kernel messages' lines (kernel log gaps
+    that could hide device errors). Raises Incomplete if journalctl is unavailable.
+    """
     rc, out = cmd(f"journalctl -k --no-pager --since '{start}' --until '{end}' -o short-iso")
     if rc != 0:
         raise Incomplete(f'kernel log unavailable (journalctl rc={rc})')
-    return [l for l in out.splitlines() if KERR_RE.search(l)]
+    errs = [l for l in out.splitlines() if KERR_RE.search(l)]
+    rc2, out2 = cmd(
+        f"journalctl --no-pager --since '{start}' --until '{end}' -o cat "
+        f"SYSLOG_IDENTIFIER=systemd-journald 2>/dev/null")
+    missed = 0
+    if rc2 == 0:
+        for m in re.finditer(r'Missed (\d+) kernel messages', out2):
+            missed += int(m.group(1))
+    else:
+        raise Incomplete(f'journald missed-message log unavailable (rc={rc2})')
+    return {'errors': errs, 'missed': missed}
+
+def kernel_errors(start, end):
+    return kernel_scan(start, end)['errors']
 
 def chunk_data(nonce, off, length):
     rng = random.Random(hashlib.blake2b(f'WLCARD:{nonce}:{off}:{length}'.encode(), digest_size=32).digest())
@@ -155,17 +213,31 @@ def chunk_data(nonce, off, length):
         struct.pack_into('<8sQQQ', data, j * SECTOR, MAGIC, nonce, off + j * SECTOR, j)
     return data
 
-def stats(vals):
+def stats(vals, chunk_mib=4.0):
     if not vals:
-        return {'median': 0, 'p99': 0, 'over5s': 0, 'max': 0, 'min': 0}
+        return {'median': 0, 'p99': 0, 'over5s': 0, 'over1s': 0, 'max': 0, 'min': 0}
     s = sorted(vals)
-    return {
+    res = {
         'median': round(s[len(s)//2], 4),
         'p99': round(s[min(len(s)-1, int(len(s)*0.99))], 4),
         'max': round(s[-1], 4),
         'min': round(s[0], 4),
         'over5s': sum(1 for x in vals if x > 5.0),
+        'over1s': sum(1 for x in vals if x > 1.0),
     }
+    # worst 256 MiB window (nominal, ignores the short tail chunk)
+    if chunk_mib > 0:
+        win = max(1, int(round(256.0 / chunk_mib)))
+        if len(vals) >= win:
+            cur = sum(vals[:win])
+            worst, worst_i = cur, win
+            for i in range(win, len(vals)):
+                cur += vals[i] - vals[i - win]
+                if cur > worst:
+                    worst, worst_i = cur, i + 1
+            res['worst_window_mib'] = round(win * chunk_mib / max(worst, 1e-9), 2)
+            res['worst_window_start_gib'] = round((worst_i - win) * chunk_mib / 1024.0, 2)
+    return res
 
 def do_identify():
     safety_check()
@@ -222,6 +294,7 @@ def do_quick(label):
     offs = [((size - CHUNK) * i // max(1, n - 1)) // CHUNK * CHUNK for i in range(n)]
     random.Random(nonce).shuffle(offs)  # separate address from elapsed time (FTL/cache state)
     w_start = now()
+    oom0 = oom_kill_count()
     buf = mmap.mmap(-1, CHUNK)
     mv = memoryview(buf)
     wlat, rlat, wfail_lat = [], [], []
@@ -232,15 +305,15 @@ def do_quick(label):
         data = chunk_data(nonce, off, CHUNK)
         buf.seek(0)
         buf.write(data)
-        t0 = time.time()
+        t0 = time.monotonic()
         try:
             k = os.pwritev(fd, [mv], off)
             if k != CHUNK:
                 raise OSError(f'short write {k}')
-            wlat.append(time.time() - t0)
+            wlat.append(time.monotonic() - t0)
             consec_err = 0
         except OSError as e:
-            wfail_lat.append(time.time() - t0)
+            wfail_lat.append(time.monotonic() - t0)
             werr.append({'off': off, 'err': str(e)})
             failed_offs.add(off)
             consec_err += 1
@@ -254,7 +327,10 @@ def do_quick(label):
         werr.append({'off': 'fsync', 'err': str(e)})
         print(f'QUICK FSYNC ERROR: {e}', flush=True)
     w_end = now()
-    seq_w = diskseq()
+    try:
+        seq_w = diskseq()
+    except OSError:
+        seq_w = None
     subprocess.run(['blockdev', '--flushbufs', DEV], capture_output=True)
     subprocess.run(['sync'], capture_output=True)
     with open('/proc/sys/vm/drop_caches', 'w') as f:
@@ -265,7 +341,7 @@ def do_quick(label):
         if off in failed_offs:
             continue  # don't count failed writes as silent corruption
         want = chunk_data(nonce, off, CHUNK)
-        t0 = time.time()
+        t0 = time.monotonic()
         try:
             buf.seek(0)
             got_b = 0
@@ -274,7 +350,7 @@ def do_quick(label):
                 if got_n <= 0:
                     raise OSError('short read / EOF')
                 got_b += got_n
-            rlat.append(time.time() - t0)
+            rlat.append(time.monotonic() - t0)
             got = buf[:]
             if got != want:
                 first = next((k for k in range(0, CHUNK, SECTOR) if got[k:k+SECTOR] != want[k:k+SECTOR]), 0)
@@ -289,35 +365,43 @@ def do_quick(label):
     v_end = now()
     os.close(fd)
     try:
-        kerrs = kernel_errors(w_start, w_end) + kernel_errors(v_start, v_end)
+        sw = kernel_scan(w_start, w_end)
+        sv = kernel_scan(v_start, v_end)
+        kerrs = sw['errors'] + sv['errors']
+        missed = sw['missed'] + sv['missed']
     except Incomplete as e:
         print('INCOMPLETE:', e, flush=True)
         return 3
+    oom1 = oom_kill_count()
+    host_interference = missed > 0 or (oom0 is not None and oom1 is not None and oom1 > oom0)
     w_mib = round(len(wlat) * CHUNK / 2**20 / max(sum(wlat), 0.01), 2)
     r_mib = round(len(rlat) * CHUNK / 2**20 / max(sum(rlat), 0.01), 2)
     wstat, rstat = stats(wlat), stats(rlat)
     w_stalls = wstat['over5s'] + sum(1 for x in wfail_lat if x > 5.0)
     if bad or werr or rerr or kerrs:
         verdict = 'BAD'
-    elif w_mib < MIN_WRITE_MIB or w_stalls > 0 or rstat['over5s'] > 0:
+    elif w_mib < MIN_WRITE_MIB or w_stalls > 0 or rstat['over5s'] > 0 or host_interference:
         verdict = 'SUSPECT'
     else:
         verdict = 'QUICK_PASS'
     print(f'=== QUICK {verdict} ({label}) ===', flush=True)
     print(f'write={w_mib} MiB/s read={r_mib} MiB/s silent_corrupt={len(bad)} werr={len(werr)} '
-          f'rerr={len(rerr)} kerr_lines={len(kerrs)} (~{len(kerrs)//3} failed cmds) '
+          f'rerr={len(rerr)} kerr_lines={len(kerrs)} missed_kernel_msgs={missed} '
+          f'host_interference={host_interference} '
           f'w_stalls>5s={w_stalls} r_stalls>5s={rstat["over5s"]} '
           f'diskseq={info["diskseq"]}->{seq_w}', flush=True)
     print(f'write per-chunk seconds: min={wstat["min"]} median={wstat["median"]} '
-          f'p99={wstat["p99"]} max={wstat["max"]}; first8={ [round(x,2) for x in wlat[:8]] } '
-          f'last8={ [round(x,2) for x in wlat[-8:]] }', flush=True)
+          f'p99={wstat["p99"]} max={wstat["max"]} over1s={wstat["over1s"]} '
+          f'worst256MiB={wstat.get("worst_window_mib")} MiB/s@{wstat.get("worst_window_start_gib")}GiB', flush=True)
     print(f'read  per-chunk seconds: min={rstat["min"]} median={rstat["median"]} '
-          f'p99={rstat["p99"]} max={rstat["max"]}', flush=True)
+          f'p99={rstat["p99"]} max={rstat["max"]} over1s={rstat["over1s"]}', flush=True)
     for l in kerrs[-10:]:
         print('  KERR:', l, flush=True)
     rec = {'label': label, 'nonce': nonce, 'verdict': verdict, 'size': size,
            'write_mib': w_mib, 'read_mib': r_mib, 'bad': bad, 'werr': werr,
-           'rerr': rerr, 'kerr': kerrs, 'write_stats': wstat, 'read_stats': rstat,
+           'rerr': rerr, 'kerr': kerrs, 'missed_kernel_msgs': missed,
+           'host_interference': host_interference,
+           'write_stats': wstat, 'read_stats': rstat,
            'write_latencies': [round(x, 4) for x in wlat],
            'read_latencies': [round(x, 4) for x in rlat],
            'start': w_start, 'end': v_end}
@@ -337,8 +421,11 @@ def do_write(label):
     st = {
         'label': label, 'nonce': nonce, 'status': 'INCOMPLETE',
         'started': w_start, 'size': info['size'], 'diskseq_start': info['diskseq'],
-        'diskid': info['diskid'], 'chunk_size': CHUNK, 'chunks': info['chunks'],
+        'diskid': info['diskid'], 'boot_id_start': info.get('boot_id'),
+        'oom_kill_start': oom_kill_count(),
+        'chunk_size': CHUNK, 'chunks': info['chunks'],
         'write_errors': [], 'write_latencies': [], 'history': [],
+        'write_stalls': [],
     }
     save_state(sp, st)
 
@@ -348,7 +435,7 @@ def do_write(label):
     last_len = clist[-1][1] if clist[-1][1] != CHUNK else 0
     buf_last = mmap.mmap(-1, last_len) if last_len else None
     lat = []
-    t_all = time.time()
+    t_all = time.monotonic()
     try:
         for i, (off, length) in enumerate(clist):
             data = chunk_data(nonce, off, length)
@@ -360,32 +447,35 @@ def do_write(label):
                 buf_last.seek(0)
                 buf_last.write(data)
                 view = memoryview(buf_last)
-            t0 = time.time()
+            t0 = time.monotonic()
             try:
                 n = os.pwritev(fd, [view], off)
                 if n != length:
                     raise OSError(f'short write {n}/{length}')
-                dt = time.time() - t0
+                dt = time.monotonic() - t0
                 lat.append(dt)
                 if dt > 5.0:
                     print(f'STALL write @{off/2**30:.3f}GiB {dt:.2f}s', flush=True)
+                    st['write_stalls'].append({'off': off, 'sec': round(dt, 3), 'at': now()})
                 if i % 16 == 15 or i == info['chunks'] - 1:
                     os.fsync(fd)
             except OSError as e:
-                st['write_errors'].append({'off': off, 'err': str(e)})
-                print(f'WRITE ERROR @{off/2**30:.3f}GiB: {e}', flush=True)
-                st['status'] = 'BAD'
-                st['history'].append({'phase': 'write', 'end': now(), 'status': 'BAD'})
+                removed_err = e.errno in (19, 123)  # ENODEV, ENOMEDIUM
+                st['write_errors'].append({'off': off, 'err': str(e), 'errno': e.errno})
+                print(f'WRITE {"REMOVED" if removed_err else "ERROR"} @{off/2**30:.3f}GiB: {e}', flush=True)
+                status = 'INCOMPLETE' if removed_err else 'BAD'
+                st['status'] = status
+                st['history'].append({'phase': 'write', 'end': now(), 'status': status})
                 save_state(sp, st)
                 os.close(fd)
-                return 2
+                return 3 if removed_err else 2
             if i % 256 == 0 or i == info['chunks'] - 1:
                 st['write_latencies'] = lat
                 save_state(sp, st)
                 done_mib = (off + length) / 2**20
                 print(f'WRITE {i+1}/{info["chunks"]} ({done_mib/1024:.1f} GiB) '
                       f'avg={done_mib/max(sum(lat),0.01):.1f} MiB/s '
-                      f'elapsed={time.time()-t_all:.0f}s errors={len(st["write_errors"])}', flush=True)
+                      f'elapsed={time.monotonic()-t_all:.0f}s errors={len(st["write_errors"])}', flush=True)
         os.fsync(fd)
     except Exception as e:
         st['status'] = 'INCOMPLETE'
@@ -406,22 +496,31 @@ def do_write(label):
     io_time = sum(lat)
     total_mib = info['size'] / 2**20
     w_mib = round(total_mib / max(io_time, 0.01), 2)
-    w_wall = round(total_mib / max(time.time() - t_all, 0.01), 2)
+    w_wall = round(total_mib / max(time.monotonic() - t_all, 0.01), 2)
     st.update({
         'write_status': 'WRITE_DONE', 'write_end': w_end, 'diskseq_end': seq_end,
+        'boot_id_end': boot_id(), 'oom_kill_end': oom_kill_count(),
         'write_avg_mib': w_mib, 'write_wall_mib': w_wall, 'write_stats': wstat,
     })
     try:
-        st['write_kernel_errors'] = kernel_errors(w_start, w_end)
+        scan = kernel_scan(w_start, w_end)
     except Incomplete as e:
         st['status'] = 'INCOMPLETE'
         save_state(sp, st)
         print('INCOMPLETE:', e, flush=True)
         return 3
+    st['write_kernel_errors'] = scan['errors']
+    st['write_missed_kernel_msgs'] = scan['missed']
+    oom_inc = (st['oom_kill_start'] is not None and st['oom_kill_end'] is not None
+               and st['oom_kill_end'] > st['oom_kill_start'])
+    st['write_host_interference'] = bool(scan['missed'] > 0 or oom_inc)
     save_state(sp, st)
     print(f'WRITE_DONE run={label} avg_io={w_mib} MiB/s wall={w_wall} MiB/s '
-          f'median={wstat["median"]}s p99={wstat["p99"]}s stalls>5s={wstat["over5s"]} '
-          f'kernel_errors={len(st["write_kernel_errors"])} elapsed={time.time()-t_all:.0f}s', flush=True)
+          f'median={wstat["median"]}s p99={wstat["p99"]}s over1s={wstat["over1s"]} '
+          f'stalls>5s={wstat["over5s"]} worst256MiB={wstat.get("worst_window_mib")}MiB/s'
+          f'@{wstat.get("worst_window_start_gib")}GiB '
+          f'kernel_errors={len(scan["errors"])} missed_kernel_msgs={scan["missed"]} '
+          f'oom_kill_inc={oom_inc} elapsed={time.monotonic()-t_all:.0f}s', flush=True)
     print('NOW REMOVE THE CARD FOR >=10s, THEN REINSERT THE SAME CARD AND RUN verify', flush=True)
     return 0
 
@@ -435,12 +534,33 @@ def do_verify(label):
     if st['status'] == 'BAD':
         print('BAD is permanent for this run; use a new label for a retest', flush=True)
         return 2
+    # Refuse to re-verify an old label after a newer write exists
+    try:
+        import glob as _glob
+        for other in _glob.glob(os.path.join(STATE_DIR, '*.json')):
+            if os.path.abspath(other) == os.path.abspath(sp):
+                continue
+            try:
+                od = json.load(open(other))
+            except Exception:
+                continue
+            if od.get('write_status') == 'WRITE_DONE' and od.get('write_end', '') > st.get('write_end', ''):
+                print(f'REFUSE: newer write state exists ({os.path.basename(other)}); '
+                      f'verify that label instead of old {label}', flush=True)
+                return 3
+    except OSError:
+        pass
     cur_seq = diskseq()
-    print(f'RESEAT CHECK: saved diskseq={st["diskseq_end"]} current={cur_seq}', flush=True)
-    if cur_seq == st['diskseq_end']:
-        print('INCOMPLETE: card was not physically reseated (diskseq unchanged)', flush=True)
+    cur_boot = boot_id()
+    saved_boot = st.get('boot_id_end') or st.get('boot_id_start')
+    boot_changed = bool(saved_boot and cur_boot and cur_boot != saved_boot)
+    print(f'RESEAT CHECK: saved diskseq={st["diskseq_end"]} current={cur_seq} '
+          f'boot_changed={boot_changed}', flush=True)
+    if cur_seq == st['diskseq_end'] and not boot_changed:
+        print('INCOMPLETE: card was not physically reseated (diskseq unchanged, same boot)', flush=True)
         return 3
     v_start = now()
+    oom_v0 = oom_kill_count()
     info = safety_check(require_writable=False)
     if info['size'] != st['size']:
         print(f'BAD: size changed {st["size"]} -> {info["size"]}', flush=True)
@@ -456,13 +576,14 @@ def do_verify(label):
     buf_last = mmap.mmap(-1, last_len) if last_len else None
     mismatches = []
     lat = []
-    t_all = time.time()
+    t_all = time.monotonic()
     removed = False
+    matched_chunks = 0
     for i, (off, length) in enumerate(clist):
         want = chunk_data(st['nonce'], off, length)
         target_buf = buf if length == CHUNK else buf_last
         target_mv = mv if length == CHUNK else memoryview(buf_last)
-        t0 = time.time()
+        t0 = time.monotonic()
         n = 0
         try:
             while n < length:
@@ -480,12 +601,14 @@ def do_verify(label):
             if len(mismatches) >= 10:
                 break
             continue
-        dt = time.time() - t0
+        dt = time.monotonic() - t0
         got = target_buf[:]
         lat.append(dt)
         if dt > 5.0:
             print(f'STALL read @{off/2**30:.3f}GiB {dt:.2f}s', flush=True)
-        if got != want:
+        if got == want:
+            matched_chunks += 1
+        else:
             first = next((k for k in range(0, length, SECTOR) if got[k:k+SECTOR] != want[k:k+SECTOR]), 0)
             tag = struct.unpack_from('<8sQQQ', got, first) if length - first >= 32 else (b'', 0, 0, 0)
             if tag[0] == MAGIC and tag[1] != st['nonce']:
@@ -512,45 +635,195 @@ def do_verify(label):
             save_state(sp, st)
     os.close(fd)
     v_end = now()
-    seq_end = diskseq()
     try:
-        kerrs = kernel_errors(v_start, v_end)
+        seq_end = diskseq()
+    except OSError:
+        seq_end = None
+    boot_end = boot_id()
+    scan_err = None
+    try:
+        sv = kernel_scan(v_start, v_end)
     except Incomplete as e:
+        sv = None
+        scan_err = str(e)
+    if sv is None and not mismatches and not removed:
         st['status'] = 'INCOMPLETE'
-        st['history'].append({'phase': 'verify', 'end': v_end, 'status': 'INCOMPLETE', 'err': str(e)})
+        st['history'].append({'phase': 'verify', 'end': v_end, 'status': 'INCOMPLETE', 'err': scan_err})
         save_state(sp, st)
-        print('INCOMPLETE:', e, flush=True)
+        print('INCOMPLETE:', scan_err, flush=True)
         return 3
+    kerrs = (sv['errors'] if sv else []) + st.get('write_kernel_errors', [])
+    missed = (sv['missed'] if sv else 0) + st.get('write_missed_kernel_msgs', 0)
+    oom_v1 = oom_kill_count()
+    oom_inc_v = (oom_v0 is not None and oom_v1 is not None and oom_v1 > oom_v0)
+    warm = st.get('oom_kill_start') is not None and st.get('oom_kill_end') is not None
+    oom_inc_w = warm and st['oom_kill_end'] > st['oom_kill_start']
+    host_interference = bool(missed > 0 or oom_inc_v or oom_inc_w)
     rstat = stats(lat)
     r_mib = round(info['size'] / 2**20 / max(sum(lat), 0.01), 2)
     w_mib = st['write_avg_mib']
     wstat = st.get('write_stats') or {}
+    w_stalls = wstat.get('over5s', 0)
     wrong_card = any(m.get('kind') == 'WRONG_OR_STALE_RUN' for m in mismatches)
-    if removed or seq_end != cur_seq or wrong_card:
+    swapped = wrong_card and matched_chunks == 0
+    if removed or seq_end != cur_seq or boot_end != cur_boot:
         verdict = 'INCOMPLETE'
+        reason = 'card removed or changed during verify'
+    elif swapped:
+        verdict = 'INCOMPLETE'
+        reason = 'different/erased card (no chunk matched this run)'
     elif mismatches or kerrs:
         verdict = 'BAD'
-    elif (w_mib < MIN_WRITE_MIB or wstat.get('over5s', 0) > 0 or rstat['over5s'] > 0 or
+        reason = 'mismatch or kernel error in write/verify window'
+    elif host_interference:
+        verdict = 'INCOMPLETE'
+        reason = 'host interference (missed kernel log messages or OOM kill); rerun on a quiet host'
+    elif (w_mib < MIN_WRITE_MIB or w_stalls > 0 or rstat['over5s'] > 0 or
           (rstat['median'] > 0 and rstat['p99'] / rstat['median'] > 5)):
         verdict = 'SUSPECT'
+        reason = 'clean data but slow/stalling (or stall >5s)'
     else:
         verdict = 'GOOD'
+        reason = 'full write + post-reseat verify clean'
     st.update({
         'verify_end': v_end, 'verify_diskseq': seq_end, 'read_avg_mib': r_mib,
-        'read_stats': rstat, 'verify_kernel_errors': kerrs,
-        'mismatch_count': len(mismatches), 'status': verdict,
+        'read_stats': rstat, 'verify_kernel_errors': sv['errors'] if sv else [],
+        'verify_missed_kernel_msgs': sv['missed'] if sv else None,
+        'host_interference': host_interference, 'matched_chunks': matched_chunks,
+        'mismatch_count': len(mismatches), 'status': verdict, 'verdict_reason': reason,
     })
     st['history'].append({'phase': 'verify', 'end': v_end, 'status': verdict,
-                          'mismatches': len(mismatches), 'kernel_errors': len(kerrs)})
+                          'mismatches': len(mismatches), 'kernel_errors': len(kerrs),
+                          'reason': reason})
     save_state(sp, st)
     print(f'=== FINAL VERDICT {verdict} ===', flush=True)
+    print(f'reason: {reason}', flush=True)
     print(f'write={w_mib} MiB/s read={r_mib} MiB/s mismatches={len(mismatches)} '
-          f'stalls>5s(write/read)={wstat.get("over5s", 0)}/{rstat["over5s"]} '
+          f'matched_chunks={matched_chunks} '
+          f'stalls>5s(write/read)={w_stalls}/{rstat["over5s"]} '
+          f'over1s(write/read)={wstat.get("over1s", 0)}/{rstat["over1s"]} '
+          f'worst256MiB={wstat.get("worst_window_mib")}MiB/s@{wstat.get("worst_window_start_gib")}GiB '
           f'p99/median={rstat["p99"]/max(rstat["median"],0.0001):.1f} '
-          f'kernel_errors={len(kerrs)} seq={cur_seq}->{seq_end} elapsed={time.time()-t_all:.0f}s', flush=True)
+          f'kernel_errors={len(kerrs)} missed_kernel_msgs={missed} '
+          f'host_interference={host_interference} '
+          f'seq={cur_seq}->{seq_end} boot_changed={boot_changed} '
+          f'elapsed={time.monotonic()-t_all:.0f}s', flush=True)
     for l in kerrs[-10:]:
         print('  KERR:', l, flush=True)
     return {'GOOD': 0, 'SUSPECT': 1, 'BAD': 2, 'INCOMPLETE': 3}[verdict]
+
+def do_rand4k(label, seconds=120):
+    """Random 4 KiB O_DIRECT tagged writes in a 1 GiB region, then cache-drop
+    readback. Boot-media style IOPS/latency screen: errors BAD, any write >2 s
+    or host interference SUSPECT, else RAND4K_PASS."""
+    info = safety_check(require_writable=True)
+    fd = info.pop('fd')
+    size = info['size']
+    region = min(1 << 30, (size // 2 // SECTOR) * SECTOR)
+    base = ((size // 2 - region // 2) // SECTOR) * SECTOR
+    slots = (region - SECTOR) // SECTOR + 1
+    nonce = secrets.randbits(64)
+    rng = random.Random(nonce)
+    buf = mmap.mmap(-1, SECTOR)
+    mv = memoryview(buf)
+    w_start = now()
+    oom0 = oom_kill_count()
+    wlat, werr, bad, rerr = [], [], [], []
+    records = []
+    stalls = []
+    t_start = time.monotonic()
+    t_end = t_start + seconds
+    while time.monotonic() < t_end:
+        off = base + rng.randrange(slots) * SECTOR
+        data = chunk_data(nonce, off, SECTOR)
+        buf.seek(0)
+        buf.write(data)
+        t0 = time.monotonic()
+        try:
+            n = os.pwritev(fd, [mv], off)
+            if n != SECTOR:
+                raise OSError(f'short write {n}/{SECTOR}')
+            dt = time.monotonic() - t0
+            wlat.append(dt)
+            records.append(off)
+            if dt > 2.0:
+                stalls.append({'off': off, 'sec': round(dt, 3)})
+                print(f'RAND4K STALL write @{off/2**30:.3f}GiB {dt:.2f}s', flush=True)
+        except OSError as e:
+            werr.append({'off': off, 'err': str(e), 'errno': e.errno})
+            print(f'RAND4K WRITE ERROR @{off/2**30:.3f}GiB: {e}', flush=True)
+            if len(werr) >= 3:
+                print('RAND4K ABORT: 3 write errors — card is BAD', flush=True)
+                break
+    try:
+        os.fsync(fd)
+    except OSError as e:
+        werr.append({'off': 'fsync', 'err': str(e)})
+        print(f'RAND4K FSYNC ERROR: {e}', flush=True)
+    w_end = now()
+    subprocess.run(['blockdev', '--flushbufs', DEV], capture_output=True)
+    subprocess.run(['sync'], capture_output=True)
+    with open('/proc/sys/vm/drop_caches', 'w') as f:
+        f.write('3\n')
+    time.sleep(1)
+    v_start = now()
+    rlat = []
+    for off in sorted(set(records)):
+        want = chunk_data(nonce, off, SECTOR)
+        t0 = time.monotonic()
+        try:
+            buf.seek(0)
+            n = 0
+            while n < SECTOR:
+                got = os.preadv(fd, [mv[n:]], off + n)
+                if got <= 0:
+                    raise OSError('short read / EOF')
+                n += got
+            rlat.append(time.monotonic() - t0)
+            if buf[:] != want:
+                bad.append({'off': off, 'kind': 'CORRUPT_OR_STALE'})
+                print(f'RAND4K MISMATCH @{off/2**30:.3f}GiB', flush=True)
+        except OSError as e:
+            rerr.append({'off': off, 'err': str(e)})
+            print(f'RAND4K READ ERROR @{off/2**30:.3f}GiB: {e}', flush=True)
+    v_end = now()
+    os.close(fd)
+    try:
+        sw = kernel_scan(w_start, w_end)
+        sv = kernel_scan(v_start, v_end)
+        kerrs = sw['errors'] + sv['errors']
+        missed = sw['missed'] + sv['missed']
+    except Incomplete as e:
+        print('INCOMPLETE:', e, flush=True)
+        return 3
+    oom1 = oom_kill_count()
+    oom_inc = oom0 is not None and oom1 is not None and oom1 > oom0
+    host_interference = bool(missed > 0 or oom_inc)
+    dur = max(time.monotonic() - t_start, 0.01)
+    wstat = stats(wlat, chunk_mib=SECTOR / 2**20)
+    rstat = stats(rlat, chunk_mib=SECTOR / 2**20)
+    iops = round(len(wlat) / dur, 1)
+    if bad or werr or rerr or kerrs:
+        verdict = 'BAD'
+    elif stalls or host_interference:
+        verdict = 'SUSPECT'
+    else:
+        verdict = 'RAND4K_PASS'
+    print(f'=== RAND4K {verdict} ({label}) ===', flush=True)
+    print(f'writes={len(wlat)} in {dur:.0f}s ({iops} IOPS) write_p99={wstat["p99"]}s '
+          f'write_max={wstat["max"]}s read_p99={rstat["p99"]}s read_max={rstat["max"]}s '
+          f'werr={len(werr)} rerr={len(rerr)} silent_corrupt={len(bad)} '
+          f'stalls>2s={len(stalls)} kerr={len(kerrs)} missed={missed} '
+          f'host_interference={host_interference}', flush=True)
+    rec = {'label': label, 'verdict': verdict, 'size': size, 'region_base': base,
+           'region_bytes': region, 'seconds': dur, 'writes': len(wlat), 'iops': iops,
+           'write_stats': wstat, 'read_stats': rstat, 'werr': werr, 'rerr': rerr,
+           'bad': bad, 'stalls': stalls, 'kerr': kerrs, 'missed': missed,
+           'host_interference': host_interference, 'start': w_start, 'end': v_end}
+    os.makedirs(STATE_DIR, exist_ok=True)
+    with open(os.path.join(STATE_DIR, f'rand4k-{re.sub(r"[^A-Za-z0-9_.-]", "", label)}.json'), 'w') as f:
+        json.dump(rec, f, indent=2)
+    return {'RAND4K_PASS': 0, 'SUSPECT': 1, 'BAD': 2}[verdict]
 
 def parse_protect(spec):
     """Parse DISKID[@SIZE_SECTORS], e.g. 0x22d631a0@62410752."""
@@ -569,9 +842,13 @@ def main(argv=None):
                     help='never touch this disk id, optionally @SIZE_SECTORS (repeatable)')
     ap.add_argument('--min-write-mib', type=float, default=9.5,
                     help='minimum sustained write MiB/s for GOOD (default: 9.5 = 10 MB/s)')
-    ap.add_argument('action', choices=['identify', 'probe', 'quick', 'write', 'verify'])
-    ap.add_argument('label', nargs='?', help='run label (auto-generated timestamp if omitted)')
+    ap.add_argument('--rand4k-seconds', type=int, default=120,
+                    help='duration of rand4k test in seconds (default: 120)')
+    ap.add_argument('action', choices=['identify', 'probe', 'quick', 'write', 'verify', 'rand4k'])
+    ap.add_argument('label', nargs='?', help='run label (required for write/verify/rand4k)')
     args = ap.parse_args(argv)
+    if args.action in ('write', 'verify', 'rand4k') and not args.label:
+        ap.error(f'{args.action} requires a label')
     state_dir = args.state_dir or default_state_dir()
     configure(args.device, state_dir, [parse_protect(p) for p in args.protect],
               args.min_write_mib)
@@ -585,6 +862,8 @@ def main(argv=None):
         return do_quick(label)
     if args.action == 'write':
         return do_write(label)
+    if args.action == 'rand4k':
+        return do_rand4k(label, args.rand4k_seconds)
     return do_verify(label)
 
 if __name__ == '__main__':
