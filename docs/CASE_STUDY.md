@@ -23,6 +23,17 @@ Three nominally 32 GB microSD cards were screened in a Linux laptop with a built
 - Final verdict: **SUSPECT** — speed and integrity recovered (~3–5× faster than scattered quick writes), supporting FTL/GC-debt rather than dead NAND, but the single >5 s write stall bars a GOOD verdict. Not for boot media; optional second full write+verify under a new label for non-critical use.
 - Two bugs surfaced and fixed in this repo: `verify` referenced undefined `wstat` at the verdict step (now reads saved `write_stats`), and the default state dir used `~` (under pkexec that resolves to `/root`, so state was not found; root now resolves `$SUDO_USER` home or `/var/lib/sdtest`, overridable via `--state-dir` / `$SDTEST_STATE_DIR`).
 
+### Final outcome: card 1 recovered to GOOD
+
+After the Opus-reviewed recovery workflow was added (`recover.py`, `rand4k`, `native_erase.sh`, `format_card.sh`), card 1 was run through a final pass on a quiet host:
+
+- quick screen: QUICK_PASS — 15.51 MiB/s write, 89.89 MiB/s read, 0 errors/stalls
+- full write `card1_opus3-p1`: 17.14 MiB/s avg (15.44 wall), median 0.266 s, p99 0.458 s, 0 stalls >5 s, 0 kernel errors, 0 missed kernel messages, no OOM kills
+- `recover.py` auto-detected physical reseat (absent 17 s, `diskseq` 98→100, size matched)
+- full verify: read 91.44 MiB/s, 0 mismatches (7,619/7,619 chunks matched), 0 stalls, 0 kernel errors → **GOOD**
+
+An intermediate pass (`card1_opus2-p1`) was data-clean (0 mismatches, 0 stalls) but marked INCOMPLETE because the host OOM-killed processes and journald missed 1,904 kernel messages during the write — demonstrating the host-interference withholding rule. Card 1 is now GOOD for general storage; boot-media use additionally needs a clean `rand4k` test and a third clean full pass.
+
 ## Lessons encoded in the tool
 
 - Shuffled offsets in `quick` (separate address from time).
